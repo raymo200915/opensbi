@@ -314,6 +314,12 @@ static void qemu_virt_wg_assert_checker(struct sbiunit_test_case *test,
 
 			writel(0, (void *)(unsigned long)reg);
 			SBIUNIT_ASSERT_EQ(test, readl((void *)(unsigned long)reg), cfg);
+			sbi_printf("[WG TEST] %s slot%u L=1: write 0, read 0x%x (unchanged)\n",
+				   expect->path, slot, cfg);
+		} else if (!sbi_strcmp(expect->path, "/soc/wgchecker@6000000") &&
+			   (slot == 2 || slot == 3)) {
+			sbi_printf("[WG TEST] %s slot%u L=0: lock bit clear; write test skipped\n",
+				   expect->path, slot);
 		}
 	}
 
@@ -337,6 +343,11 @@ static void qemu_virt_wg_assert_checker(struct sbiunit_test_case *test,
 
 		writel(0, (void *)(unsigned long)reg);
 		SBIUNIT_ASSERT_EQ(test, readl((void *)(unsigned long)reg), cfg);
+		sbi_printf("[WG TEST] %s slot%u L=1: write 0, read 0x%x (unchanged)\n",
+			   expect->path, expect->slot_count, cfg);
+	} else if (!sbi_strcmp(expect->path, "/soc/wgchecker@6002000")) {
+		sbi_printf("[WG TEST] %s slot%u L=0: lock bit clear; write test skipped\n",
+			   expect->path, expect->slot_count);
 	}
 }
 
@@ -520,6 +531,9 @@ static void qemu_virt_wg_failure_test(struct sbiunit_test_case *test)
 								  dom0,
 								  cur_dom),
 				  0);
+
+	sbi_printf("[WG TEST] failure trap cause=0x%lx tval=0x%lx\n",
+		   trap.cause, trap.tval);
 
 	SBIUNIT_ASSERT_EQ(test, trap.cause, CAUSE_STORE_ACCESS);
 	SBIUNIT_ASSERT_EQ(test, trap.tval, QEMU_VIRT_WG_DENIED_STORE_ADDR);
