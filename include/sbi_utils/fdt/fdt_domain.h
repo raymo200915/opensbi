@@ -15,8 +15,6 @@
 
 #ifdef CONFIG_FDT_DOMAIN
 
-struct sbi_domain;
-
 /**
  * Iterate over each domains in device tree
  *
@@ -75,7 +73,6 @@ int fdt_domains_populate(const void *fdt);
 
 static inline void fdt_domain_fixup(void *fdt) { }
 static inline int fdt_domains_populate(const void *fdt) { return 0; }
-
 #endif
 
 #endif /* __FDT_DOMAIN_H__ */
