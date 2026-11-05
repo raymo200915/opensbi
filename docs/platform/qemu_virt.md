@@ -155,6 +155,34 @@ qemu-system-riscv32 -M virt -m 256M -nographic \
 	-append "root=/dev/vda rw console=ttyS0"
 ```
 
+WorldGuard on QEMU virt
+-----------------------
+
+The WorldGuard-enabled QEMU virt machine supplies checker and per-hart Worlds
+properties in its base device tree. A test configuration must supply checker
+partitions, OpenSBI domain `wid` and `widdeleg` properties, and references
+to the harts assigned to each domain.
+
+The checker is programmed once during cold boot. OpenSBI reads regions,
+permissions and policy from each checker provider's `partition@N` children;
+it does not validate consumer `access-controllers` references. Overlapping
+partitions are rejected. Aligned power-of-two regions use NAPOT; other
+regions use TOR, sharing the preceding boundary when possible. The allocator
+does not guarantee a globally minimal slot count.
+
+After programming, OpenSBI prints the decoded slot registers and slot usage.
+Usage includes active rule slots and OFF slots used as TOR boundaries, but
+excludes the fixed initial slot. The QEMU reset bypass is disabled after the
+new rules have been installed. For the QEMU test scenario, the M-mode WID must
+have read and write permission in every described partition, and the DRAM
+rules must cover the boot firmware, current scratch area and FDT.
+
+The QEMU virt UART checker has one rule slot whose hardware address bounds are
+wider than its sole downstream UART. The implementation recognizes the fixed
+QEMU virt UART topology and applies the UART partition to that subordinate
+device. Other single-slot checkers require the partition to match their fixed
+slot bounds. This exception is specific to the current QEMU model.
+
 Debugging with GDB
 ------------------
 
