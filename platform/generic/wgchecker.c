@@ -544,10 +544,84 @@ static void wgchecker_dump(const struct wgchecker_checker *checker)
 		   checker->slot_count, used, checker->slot_count - used);
 }
 
+int wgchecker_plan_slots(const struct wgchecker_range *ranges, u32 count,
+			 u64 initial_boundary, u64 final_boundary, u32 slot_count,
+			 struct wgchecker_slot_plan *plan, u32 *next_slot)
+{
+	u64 prev_end = initial_boundary;
+	u32 i, slot = 1;
+
+	if ((!ranges && count) || !slot_count || !plan || !next_slot)
+		return SBI_EINVAL;
+
+	for (i = 0; i < count; i++) {
+		const struct wgchecker_range *range = &ranges[i];
+		bool napot = wgchecker_range_is_napot(range);
+		bool fixed_end = i == count - 1 &&
+				 range->base + range->size == final_boundary;
+
+		if (fixed_end && slot == slot_count)
+			napot = false;
+
+		if (!napot && range->base != prev_end) {
+			if (slot >= slot_count)
+				return SBI_EINVAL;
+			plan[slot++].addr = wgchecker_slot_addr_encode(range->base);
+		}
+		if (slot > slot_count || (slot == slot_count && (!fixed_end || napot)))
+			return SBI_EINVAL;
+		if (napot) {
+			plan[slot].addr = (range->base >> 2) | ((range->size >> 3) - 1);
+			plan[slot].cfg = wgchecker_encode_slot_cfg(range->cfg & ~WGCHECKER_CONFIG_L,
+							      WGCHECKER_SLOT_CFG_A_NAPOT);
+		} else {
+			plan[slot].addr = wgchecker_slot_addr_encode(range->base + range->size);
+			plan[slot].cfg = wgchecker_encode_slot_cfg(range->cfg & ~WGCHECKER_CONFIG_L,
+							      WGCHECKER_SLOT_CFG_A_TOR);
+		}
+		plan[slot].perm = range->perm;
+		if (range->cfg & WGCHECKER_CONFIG_L) {
+			plan[slot].lock = true;
+			if (!napot && slot > 1)
+				plan[slot - 1].lock = true;
+		}
+		prev_end = range->base + range->size;
+		slot++;
+	}
+	*next_slot = slot;
+	return 0;
+}
+
+static bool wgchecker_range_overlaps(const struct wgchecker_range *range,
+				     u64 addr, u64 size)
+{
+	return size && addr + size >= addr && addr < range->base + range->size &&
+	       range->base < addr + size;
+}
+
+static bool wgchecker_final_ranges_have_boot_memory(const struct wgchecker_checker *checker,
+						   u32 count)
+{
+	struct sbi_scratch *scratch = sbi_scratch_thishart_ptr();
+	const void *fdt = fdt_get_address();
+	u32 i = checker->range_count > count ? checker->range_count - count : 0;
+
+	for (; i < checker->range_count; i++) {
+		const struct wgchecker_range *range = &checker->ranges[i];
+
+		if (wgchecker_range_overlaps(range, scratch->fw_start, scratch->fw_size) ||
+		    wgchecker_range_overlaps(range, (unsigned long)scratch, sizeof(*scratch)) ||
+		    wgchecker_range_overlaps(range, (unsigned long)fdt, fdt_totalsize(fdt)))
+			return true;
+	}
+	return false;
+}
+
 static int wgchecker_program_checker(const struct wgchecker_checker *checker)
 {
-	u64 prev_end = 0;
-	u32 required_slots = 0, slot = 1, i;
+	struct wgchecker_slot_plan *plan;
+	u64 initial_boundary, final_boundary;
+	u32 slot, next_slot, i;
 	u32 cfg;
 	int rc;
 
@@ -615,100 +689,45 @@ static int wgchecker_program_checker(const struct wgchecker_checker *checker)
 		return 0;
 	}
 
-	for (i = 0; i < checker->range_count; i++) {
-		if (wgchecker_range_is_napot(&checker->ranges[i])) {
-			required_slots++;
-			prev_end = checker->ranges[i].base + checker->ranges[i].size;
-			continue;
-		}
-		if (!i || checker->ranges[i].base != prev_end)
-			required_slots++;
-		required_slots++;
-		prev_end = checker->ranges[i].base + checker->ranges[i].size;
+	initial_boundary = wgchecker_read64(checker->mmio_base +
+					    WGCHECKER_MMIO_SLOT_BASE +
+					    WGCHECKER_MMIO_SLOT_ADDR) << 2;
+	final_boundary = wgchecker_read64(checker->mmio_base + WGCHECKER_MMIO_SLOT_BASE +
+					  (u64)checker->slot_count * WGCHECKER_MMIO_SLOT_STRIDE +
+					  WGCHECKER_MMIO_SLOT_ADDR) << 2;
+	plan = sbi_calloc((size_t)checker->slot_count + 1, sizeof(*plan));
+	if (!plan)
+		return SBI_ENOMEM;
+	rc = wgchecker_plan_slots(checker->ranges, checker->range_count,
+				  initial_boundary, final_boundary, checker->slot_count,
+				  plan, &next_slot);
+	if (rc)
+		goto out;
+	/* The last mutable slot is also the reset TOR bypass lower bound. */
+	if (checker->qemu_virt_dram && next_slot >= checker->slot_count &&
+	    wgchecker_final_ranges_have_boot_memory(checker,
+					       next_slot > checker->slot_count ? 2 : 1)) {
+		sbi_printf("[WG] checker %s cannot safely replace boot bypass\n",
+			   checker->name);
+		rc = SBI_EINVAL;
+		goto out;
 	}
-
-	if (required_slots > checker->slot_count - 1)
-		return SBI_EINVAL;
 	rc = wgchecker_enable_default_errors(checker);
 	if (rc)
-		return rc;
+		goto out;
 
-	prev_end = 0;
-	for (i = 0; i < checker->range_count; i++) {
-		const struct wgchecker_range *range = &checker->ranges[i];
-		u64 end = range->base + range->size;
+	for (slot = 1; slot < next_slot; slot++) {
+		u64 reg = checker->mmio_base + WGCHECKER_MMIO_SLOT_BASE +
+			  (u64)slot * WGCHECKER_MMIO_SLOT_STRIDE;
 
-		if (wgchecker_range_is_napot(range)) {
-			u64 encoded = (range->base >> 2) | ((range->size >> 3) - 1);
-
-			cfg = wgchecker_encode_slot_cfg(range->cfg & ~WGCHECKER_CONFIG_L,
-						       WGCHECKER_SLOT_CFG_A_NAPOT);
-			wgchecker_write64(checker->mmio_base +
-					   WGCHECKER_MMIO_SLOT_BASE +
-					   slot * WGCHECKER_MMIO_SLOT_STRIDE +
-					   WGCHECKER_MMIO_SLOT_ADDR, encoded);
-			wgchecker_write64(checker->mmio_base +
-					   WGCHECKER_MMIO_SLOT_BASE +
-					   slot * WGCHECKER_MMIO_SLOT_STRIDE +
-					   WGCHECKER_MMIO_SLOT_PERM, range->perm);
-			wgchecker_write32(checker->mmio_base +
-					   WGCHECKER_MMIO_SLOT_BASE +
-					   slot * WGCHECKER_MMIO_SLOT_STRIDE +
-					   WGCHECKER_MMIO_SLOT_CFG,
-					   cfg);
-			rc = wgchecker_verify_slot(checker, slot, encoded, range->perm,
-						   cfg, true);
-			if (rc)
-				return rc;
-			prev_end = end;
-			slot++;
-			continue;
-		}
-
-		if (!i || range->base != prev_end) {
-			wgchecker_write64(checker->mmio_base +
-					   WGCHECKER_MMIO_SLOT_BASE +
-					   slot * WGCHECKER_MMIO_SLOT_STRIDE +
-					   WGCHECKER_MMIO_SLOT_ADDR,
-					   wgchecker_slot_addr_encode(range->base));
-			wgchecker_write64(checker->mmio_base +
-					   WGCHECKER_MMIO_SLOT_BASE +
-					   slot * WGCHECKER_MMIO_SLOT_STRIDE +
-					   WGCHECKER_MMIO_SLOT_PERM, 0);
-			wgchecker_write32(checker->mmio_base +
-					   WGCHECKER_MMIO_SLOT_BASE +
-					   slot * WGCHECKER_MMIO_SLOT_STRIDE +
-					   WGCHECKER_MMIO_SLOT_CFG,
-					   WGCHECKER_SLOT_CFG_A_OFF);
-			rc = wgchecker_verify_slot(checker, slot,
-						   wgchecker_slot_addr_encode(range->base),
-						   0, WGCHECKER_SLOT_CFG_A_OFF, true);
-			if (rc)
-				return rc;
-			slot++;
-		}
-
-		wgchecker_write64(checker->mmio_base + WGCHECKER_MMIO_SLOT_BASE +
-				   slot * WGCHECKER_MMIO_SLOT_STRIDE +
-				   WGCHECKER_MMIO_SLOT_ADDR,
-				   wgchecker_slot_addr_encode(end));
-		wgchecker_write64(checker->mmio_base + WGCHECKER_MMIO_SLOT_BASE +
-				   slot * WGCHECKER_MMIO_SLOT_STRIDE +
-				   WGCHECKER_MMIO_SLOT_PERM, range->perm);
-		wgchecker_write32(checker->mmio_base + WGCHECKER_MMIO_SLOT_BASE +
-				   slot * WGCHECKER_MMIO_SLOT_STRIDE +
-				   WGCHECKER_MMIO_SLOT_CFG,
-				   wgchecker_encode_slot_cfg(range->cfg & ~WGCHECKER_CONFIG_L,
-							      WGCHECKER_SLOT_CFG_A_TOR));
-		cfg = wgchecker_encode_slot_cfg(range->cfg & ~WGCHECKER_CONFIG_L,
-					       WGCHECKER_SLOT_CFG_A_TOR);
-		rc = wgchecker_verify_slot(checker, slot,
-					   wgchecker_slot_addr_encode(end),
-					   range->perm, cfg, true);
+		if (slot != checker->slot_count)
+			wgchecker_write64(reg + WGCHECKER_MMIO_SLOT_ADDR, plan[slot].addr);
+		wgchecker_write64(reg + WGCHECKER_MMIO_SLOT_PERM, plan[slot].perm);
+		wgchecker_write32(reg + WGCHECKER_MMIO_SLOT_CFG, plan[slot].cfg);
+		rc = wgchecker_verify_slot(checker, slot, plan[slot].addr,
+					   plan[slot].perm, plan[slot].cfg, true);
 		if (rc)
-			return rc;
-		prev_end = end;
-		slot++;
+			goto out;
 	}
 
 	/*
@@ -716,41 +735,32 @@ static int wgchecker_program_checker(const struct wgchecker_checker *checker)
 	 * rule set is fully programmed, otherwise the DRAM checker can deny
 	 * OpenSBI's own RAM accesses mid-update.
 	 */
-	rc = wgchecker_program_clear_slots_from(checker, slot);
+	rc = wgchecker_program_clear_slots_from(checker, next_slot);
 	if (rc)
-		return rc;
-	wgchecker_write32(checker->mmio_base + WGCHECKER_MMIO_SLOT_BASE +
+		goto out;
+	if (next_slot <= checker->slot_count) {
+		wgchecker_write32(checker->mmio_base + WGCHECKER_MMIO_SLOT_BASE +
 			  checker->slot_count * WGCHECKER_MMIO_SLOT_STRIDE +
 			  WGCHECKER_MMIO_SLOT_CFG, WGCHECKER_SLOT_CFG_A_OFF);
-	if (readl((void *)(unsigned long)(checker->mmio_base +
+		if (readl((void *)(unsigned long)(checker->mmio_base +
 		 WGCHECKER_MMIO_SLOT_BASE + checker->slot_count *
 		 WGCHECKER_MMIO_SLOT_STRIDE + WGCHECKER_MMIO_SLOT_CFG)) !=
-	    WGCHECKER_SLOT_CFG_A_OFF)
-		return SBI_EIO;
-
-	prev_end = 0;
-	slot = 1;
-	for (i = 0; i < checker->range_count; i++) {
-		const struct wgchecker_range *range = &checker->ranges[i];
-		bool napot = wgchecker_range_is_napot(range);
-
-		if (!napot && (!i || range->base != prev_end))
-			slot++;
-		if (range->cfg & WGCHECKER_CONFIG_L) {
-			if (!napot && slot > 1) {
-				rc = wgchecker_lock_slot(checker, slot - 1);
-				if (rc)
-					return rc;
-			}
-			rc = wgchecker_lock_slot(checker, slot);
-			if (rc)
-				return rc;
+	    WGCHECKER_SLOT_CFG_A_OFF) {
+			rc = SBI_EIO;
+			goto out;
 		}
-		prev_end = range->base + range->size;
-		slot++;
 	}
 
-	return 0;
+	for (slot = 1; slot < next_slot; slot++) {
+		if (!plan[slot].lock)
+			continue;
+		rc = wgchecker_lock_slot(checker, slot);
+		if (rc)
+			goto out;
+	}
+out:
+	sbi_free(plan);
+	return rc;
 }
 
 u32 wgchecker_count_platform_checkers(void *fdt)

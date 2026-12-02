@@ -83,6 +83,21 @@ struct wgchecker_range {
 	u32 cfg;
 };
 
+struct wgchecker_slot_plan {
+	u64 addr;
+	u64 perm;
+	u32 cfg;
+	bool lock;
+};
+
+/*
+ * Ranges must be validated, sorted and non-overlapping; plan has slot_count + 1
+ * zeroed entries. The last entry can only describe a fixed-end TOR rule.
+ */
+int wgchecker_plan_slots(const struct wgchecker_range *ranges, u32 count,
+			 u64 initial_boundary, u64 final_boundary, u32 slot_count,
+			 struct wgchecker_slot_plan *plan, u32 *next_slot);
+
 u32 wgchecker_count_platform_checkers(void *fdt);
 int wgchecker_init(void *fdt);
 void wgchecker_cleanup(void);
